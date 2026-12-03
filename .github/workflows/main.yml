@@ -1,0 +1,133 @@
+name: Build WILDROOT APK
+
+# Builds the WILDROOT Godot project into a signed debug APK for Meta Quest.
+# Push any commit (or run manually) and grab the WILDROOT-APK artifact.
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: "4.4.1"
+  GODOT_RELEASE: "4.4.1-stable"
+  PROJECT_PATH: .
+  APK_OUTPUT: build/android/WILDROOT.apk
+
+jobs:
+  build-android:
+    name: Export Android APK (OpenXR)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Java (for the debug keystore)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache Godot editor + export templates
+        uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/godot
+            /home/runner/.local/share/godot/export_templates
+          key: godot-${{ env.GODOT_RELEASE }}
+
+      - name: Download Godot ${{ env.GODOT_VERSION }}
+        run: |
+          mkdir -p /home/runner/godot
+          cd /home/runner/godot
+          if [ ! -f godot ]; then
+            curl -L --retry 3 -o godot.zip \
+              "https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+            unzip -o godot.zip
+            mv Godot_v${GODOT_VERSION}-stable_linux.x86_64 godot
+            chmod +x godot
+          fi
+          /home/runner/godot/godot --version
+
+      - name: Download export templates
+        run: |
+          TMPL_DIR=/home/runner/.local/share/godot/export_templates/${GODOT_VERSION}.stable
+          mkdir -p "$TMPL_DIR"
+          if [ ! -f "$TMPL_DIR/android_debug.apk" ]; then
+            cd /tmp
+            curl -L --retry 3 -o templates.tpz \
+              "https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+            unzip -o templates.tpz
+            cp templates/* "$TMPL_DIR/"
+          fi
+          ls "$TMPL_DIR" | head -6
+
+      - name: Generate debug keystore
+        run: |
+          mkdir -p "$HOME/keystore"
+          if [ ! -f "$HOME/keystore/debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore "$HOME/keystore/debug.keystore" \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Android Debug,O=MoonyDev,C=US"
+          fi
+
+      - name: Write editor settings (keystore + no first-run wizard)
+        run: |
+          mkdir -p "$HOME/.config/godot"
+          ES="$HOME/.config/godot/editor_settings-4.4.tres"
+          {
+            echo 'config_version=5'
+            echo ''
+            echo '[application]'
+            echo ''
+            echo 'config/features=PackedStringArray("4.4")'
+            echo 'config/version="4.4.1"'
+            echo ''
+            echo '[export]'
+            echo ''
+            echo "android/debug_keystore=\"$HOME/keystore/debug.keystore\""
+            echo 'android/debug_keystore_user="androiddebugkey"'
+            echo 'android/debug_keystore_password="android"'
+            echo "android/release_keystore=\"$HOME/keystore/debug.keystore\""
+            echo 'android/release_keystore_user="androiddebugkey"'
+            echo 'android/release_keystore_password="android"'
+          } > "$ES"
+          cat "$ES"
+
+      - name: Import project assets
+        run: |
+          /home/runner/godot/godot --headless --path "$PROJECT_PATH" --import 2>&1 | tail -5
+
+      - name: Export debug APK
+        run: |
+          mkdir -p build/android
+          /home/runner/godot/godot --headless --path "$PROJECT_PATH" \
+            --export-debug "Android" "$APK_OUTPUT" 2>&1 | tail -20
+          ls -la build/android/
+
+      - name: Quick sanity check on the APK
+        run: |
+          test -f "$APK_OUTPUT" || { echo "APK missing!"; exit 1; }
+          unzip -l "$APK_OUTPUT" | grep -E "lib/arm64-v8a|AndroidManifest|assets" | head -5
+          echo "APK size: $(du -h "$APK_OUTPUT" | cut -f1)"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WILDROOT-APK
+          path: ${{ env.APK_OUTPUT }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Attach APK to GitHub release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.APK_OUTPUT }}
