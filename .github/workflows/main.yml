@@ -1,7 +1,26 @@
 name: Build WILDROOT APK
 
 # Builds the WILDROOT Godot project into a signed debug APK for Meta Quest.
-# Push any commit (or run manually) and grab the WILDROOT-APK artifact.
+#
+# FIX LOG (why the old workflow said "APK missing!"):
+#   1. The Godot project was NOT in the repo root - it was locked inside
+#      WILDROOT_project.zip. Godot exported nothing. This workflow now
+#      extracts the zip (or uses the repo root directly if project.godot
+#      is ever committed) and points PROJECT_PATH at the right folder.
+#   2. The old export/import steps piped Godot into `tail`, which swallowed
+#      the real exit code, so a dead export "passed". Every Godot step now
+#      runs with `set -o pipefail` and fails loudly.
+#   3. The debug keystore is now wired DIRECTLY into export_presets.cfg
+#      (preset keystore fields take priority over editor settings).
+#   4. The APK is written to an absolute path so the sanity check and
+#      artifact upload always look in the same place Godot wrote to.
+#   5. Godot 4.4 refuses to export an APK without the Android SDK
+#      (platform-tools + build-tools/apksigner) and a Java SDK path -
+#      both are now explicitly given to Godot via editor settings.
+#   6. OpenXR Android exports REQUIRE the Gradle build path. The preset is
+#      switched to use_gradle_build=true and Godot installs the Android
+#      build template itself via --install-android-build-template.
+#   7. The editor settings file now uses Godot's real .tres format.
 
 on:
   push:
@@ -9,17 +28,23 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   GODOT_VERSION: "4.4.1"
   GODOT_RELEASE: "4.4.1-stable"
-  PROJECT_PATH: .
   APK_OUTPUT: build/android/WILDROOT.apk
 
 jobs:
   build-android:
-    name: Export Android APK (OpenXR)
+    name: Export Android APK (OpenXR, Quest)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Checkout project
@@ -27,7 +52,26 @@ jobs:
         with:
           lfs: true
 
-      - name: Set up Java (for the debug keystore)
+      - name: Extract Godot project from WILDROOT_project.zip
+        run: |
+          if [ ! -f project.godot ]; then
+            if [ -f WILDROOT_project.zip ]; then
+              echo "No project.godot at repo root - extracting WILDROOT_project.zip ..."
+              unzip -q -o WILDROOT_project.zip
+            else
+              echo "::error::No project.godot at repo root and no WILDROOT_project.zip to extract."
+              exit 1
+            fi
+          fi
+          PROJ_DIR="$(dirname "$(find . -maxdepth 3 -name project.godot -print | head -1)")"
+          if [ ! -f "$PROJ_DIR/project.godot" ]; then
+            echo "::error::project.godot was not found even after extraction."
+            exit 1
+          fi
+          echo "PROJECT_PATH=$PROJ_DIR" >> "$GITHUB_ENV"
+          echo "Godot project located at: $PROJ_DIR"
+
+      - name: Set up Java 17 (for the debug keystore)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -39,9 +83,9 @@ jobs:
           path: |
             /home/runner/godot
             /home/runner/.local/share/godot/export_templates
-          key: godot-${{ env.GODOT_RELEASE }}
+          key: godot-${{ env.GODOT_RELEASE }}-v2
 
-      - name: Download Godot ${{ env.GODOT_VERSION }}
+      - name: Download Godot editor
         run: |
           mkdir -p /home/runner/godot
           cd /home/runner/godot
@@ -65,6 +109,7 @@ jobs:
             unzip -o templates.tpz
             cp templates/* "$TMPL_DIR/"
           fi
+          test -f "$TMPL_DIR/android_debug.apk" || { echo "::error::android_debug.apk template missing"; ls -la "$TMPL_DIR"; exit 1; }
           ls "$TMPL_DIR" | head -6
 
       - name: Generate debug keystore
@@ -78,44 +123,99 @@ jobs:
               -dname "CN=Android Debug,O=MoonyDev,C=US"
           fi
 
-      - name: Write editor settings (keystore + no first-run wizard)
+      - name: Write editor settings (keystore + SDK paths)
         run: |
+          test -n "$JAVA_HOME" || { echo "::error::JAVA_HOME not set"; exit 1; }
+          test -n "$ANDROID_HOME" || { echo "::error::ANDROID_HOME not set"; exit 1; }
           mkdir -p "$HOME/.config/godot"
           ES="$HOME/.config/godot/editor_settings-4.4.tres"
           {
-            echo 'config_version=5'
+            echo '[gd_resource type="EditorSettings" format=3]'
             echo ''
-            echo '[application]'
+            echo '[resource]'
             echo ''
-            echo 'config/features=PackedStringArray("4.4")'
-            echo 'config/version="4.4.1"'
-            echo ''
-            echo '[export]'
-            echo ''
-            echo "android/debug_keystore=\"$HOME/keystore/debug.keystore\""
-            echo 'android/debug_keystore_user="androiddebugkey"'
-            echo 'android/debug_keystore_password="android"'
-            echo "android/release_keystore=\"$HOME/keystore/debug.keystore\""
-            echo 'android/release_keystore_user="androiddebugkey"'
-            echo 'android/release_keystore_password="android"'
+            echo 'application/config/version = "4.4.1"'
+            echo "export/android/java_sdk_path = \"$JAVA_HOME\""
+            echo "export/android/android_sdk_path = \"$ANDROID_HOME\""
+            echo "export/android/debug_keystore = \"$HOME/keystore/debug.keystore\""
+            echo 'export/android/debug_keystore_user = "androiddebugkey"'
+            echo 'export/android/debug_keystore_password = "android"'
           } > "$ES"
           cat "$ES"
 
+      - name: Ensure Android SDK has platform-tools + build-tools (apksigner)
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          if [ ! -x "$ANDROID_HOME/platform-tools/adb" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" >/dev/null
+          fi
+          if ! ls "$ANDROID_HOME"/build-tools/*/apksigner >/dev/null 2>&1; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" >/dev/null
+          fi
+          test -x "$ANDROID_HOME/platform-tools/adb" || { echo "::error::adb missing"; exit 1; }
+          ls "$ANDROID_HOME"/build-tools/*/apksigner
+
       - name: Import project assets
         run: |
-          /home/runner/godot/godot --headless --path "$PROJECT_PATH" --import 2>&1 | tail -5
+          set -o pipefail
+          /home/runner/godot/godot --headless --path "$PROJECT_PATH" --import 2>&1 | tail -15
+
+      - name: Wire keystore into export preset and detect its name
+        id: preset
+        run: |
+          python3 - <<'PYEOF'
+          import os, pathlib, re
+
+          cfg = pathlib.Path(os.environ["PROJECT_PATH"]) / "export_presets.cfg"
+          s = cfg.read_text()
+          ks = os.path.expanduser("~/keystore/debug.keystore")
+          blocks = re.split(r"(?=\[preset\.\d+\])", s)
+          name = None
+          for i, b in enumerate(blocks):
+              if 'platform="Android"' not in b:
+                  continue
+              for key, val in (
+                  ("keystore/debug", ks),
+                  ("keystore/debug_user", "androiddebugkey"),
+                  ("keystore/debug_password", "android"),
+                  ("gradle_build/use_gradle_build", "true"),
+              ):
+                  pat = r"^" + re.escape(key) + r"\s*=.*$"
+                  if re.search(pat, b, re.M):
+                      b = re.sub(pat, lambda _: key + '="' + val + '"', b, flags=re.M)
+                  else:
+                      b = b.replace('platform="Android"\n', 'platform="Android"\n' + key + '="' + val + '"\n', 1)
+              blocks[i] = b
+              m = re.search(r'^name="([^"]*)"', b, re.M)
+              name = m.group(1) if m else None
+              break
+
+          if name is None:
+              raise SystemExit("ERROR: no Android export preset found in export_presets.cfg")
+
+          cfg.write_text("".join(blocks))
+          print("Preset patched (keystore + gradle build for OpenXR): " + name)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("name=" + name + "\n")
+          PYEOF
 
       - name: Export debug APK
         run: |
-          mkdir -p build/android
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/build/android"
+          APK_ABS="$GITHUB_WORKSPACE/$APK_OUTPUT"
+          echo "Exporting preset '${{ steps.preset.outputs.name }}' to $APK_ABS"
+          # --install-android-build-template installs android/ (gradle project +
+          # .build_version marker) before exporting; required for OpenXR builds.
           /home/runner/godot/godot --headless --path "$PROJECT_PATH" \
-            --export-debug "Android" "$APK_OUTPUT" 2>&1 | tail -20
-          ls -la build/android/
+            --install-android-build-template \
+            --export-debug "${{ steps.preset.outputs.name }}" "$APK_ABS" 2>&1 | tail -40
+          ls -la "$GITHUB_WORKSPACE/build/android/"
 
       - name: Quick sanity check on the APK
         run: |
           test -f "$APK_OUTPUT" || { echo "APK missing!"; exit 1; }
-          unzip -l "$APK_OUTPUT" | grep -E "lib/arm64-v8a|AndroidManifest|assets" | head -5
+          unzip -l "$APK_OUTPUT" | grep -E "lib/arm64-v8a|AndroidManifest|assets" | head -5 || true
           echo "APK size: $(du -h "$APK_OUTPUT" | cut -f1)"
 
       - name: Upload APK artifact
